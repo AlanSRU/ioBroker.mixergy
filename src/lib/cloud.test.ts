@@ -172,7 +172,10 @@ describe('MixergyCloud', () => {
 
     it('says when the login itself was rejected, with the response but no secrets', async () => {
         const api = fakeApi({
-            [`POST ${BASE}/account/login`]: () => ({ status: 403, body: { message: 'Account locked', token: 'abc123' } }),
+            [`POST ${BASE}/account/login`]: () => ({
+                status: 403,
+                body: { message: 'Account locked', token: 'abc123' },
+            }),
         });
         const cloud = new MixergyCloud({ ...credentials, fetch: api.fetch });
         const err = await cloud.listTanks().catch((e: unknown) => e);
