@@ -170,6 +170,27 @@ describe('MixergyCloud', () => {
         await expect(cloud.listTanks()).to.be.rejectedWith(MixergyAuthError);
     });
 
+    it('says when the login itself was rejected, with the response but no secrets', async () => {
+        const api = fakeApi({
+            [`POST ${BASE}/account/login`]: () => ({ status: 403, body: { message: 'Account locked', token: 'abc123' } }),
+        });
+        const cloud = new MixergyCloud({ ...credentials, fetch: api.fetch });
+        const err = await cloud.listTanks().catch((e: unknown) => e);
+        expect(err).to.be.instanceOf(MixergyAuthError);
+        expect((err as MixergyAuthError).login).to.equal(true);
+        expect((err as Error).message).to.include('POST /api/v2/account/login returned HTTP 403');
+        expect((err as Error).message).to.include('Account locked');
+        expect((err as Error).message).to.not.include('abc123');
+    });
+
+    it('tells a rejected request apart from a rejected login', async () => {
+        const api = fakeApi({ [`GET ${BASE}/tanks`]: () => ({ status: 403 }) });
+        const cloud = new MixergyCloud({ ...credentials, fetch: api.fetch });
+        const err = await cloud.listTanks().catch((e: unknown) => e);
+        expect((err as MixergyAuthError).login).to.equal(false);
+        expect((err as Error).message).to.include('GET /api/v2/tanks returned HTTP 403');
+    });
+
     it('raises MixergyAuthError when a request is still rejected after re-login', async () => {
         const api = fakeApi({ [`GET ${BASE}/tanks`]: () => ({ status: 401 }) });
         const cloud = new MixergyCloud({ ...credentials, fetch: api.fetch });

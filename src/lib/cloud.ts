@@ -36,11 +36,30 @@ export class MixergyAuthError extends MixergyApiError {
     /**
      * @param message - error text
      * @param status - HTTP status, when there was a response
+     * @param login - true when the login itself was rejected (email/password), false for a later request
      */
-    public constructor(message: string, status?: number) {
+    public constructor(
+        message: string,
+        status?: number,
+        public readonly login = true,
+    ) {
         super(message, status);
         this.name = 'MixergyAuthError';
     }
+}
+
+/**
+ * A short, single-line excerpt of an error response for the log, with anything that looks like a
+ * token or password blanked out.
+ *
+ * @param text - response body
+ */
+export function responseExcerpt(text: string): string {
+    const clean = text
+        .replace(/("(?:token|access_?token|refresh_?token|password)"\s*:\s*")[^"]*"/gi, '$1…"')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return clean.length > 200 ? `${clean.slice(0, 200)}…` : clean;
 }
 
 /** A tank as listed on the account. */
@@ -79,6 +98,8 @@ export interface CloudOptions {
     fetch?: typeof fetch;
     /** Injected for tests. */
     now?: () => number;
+    /** Receives one line per request (method, path, status, time) for the adapter's debug log. */
+    debug?: (message: string) => void;
 }
 
 /**
@@ -296,6 +317,8 @@ export class MixergyCloud {
 
         let status: number;
         let text: string;
+        const started = Date.now();
+        const path = new URL(url).pathname;
         try {
             const res = await this.fetchImpl(url, {
                 method,
@@ -307,8 +330,14 @@ export class MixergyCloud {
             status = res.status;
             text = await res.text();
         } catch (err) {
-            throw new MixergyApiError(`${method} ${new URL(url).pathname} failed: ${(err as Error).message}`);
+            this.options.debug?.(
+                `${method} ${path} failed after ${Date.now() - started} ms: ${(err as Error).message}`,
+            );
+            throw new MixergyApiError(`${method} ${path} failed: ${(err as Error).message}`);
         }
+        this.options.debug?.(
+            `${method} ${path} → HTTP ${status} in ${Date.now() - started} ms${auth ? (retried ? ' (after re-login)' : '') : ' (no token)'}`,
+        );
 
         if (status === 401 || status === 403) {
             if (auth && status === 401 && !retried) {
@@ -316,7 +345,13 @@ export class MixergyCloud {
                 return this.request(method, url, body, auth, true);
             }
             this.token = null;
-            throw new MixergyAuthError(`Mixergy rejected the credentials (HTTP ${status})`, status);
+            const login = !auth && method === 'POST';
+            const excerpt = responseExcerpt(text);
+            throw new MixergyAuthError(
+                `Mixergy rejected the ${login ? 'login' : 'request'}: ${method} ${path} returned HTTP ${status}${excerpt ? ` (${excerpt})` : ''}`,
+                status,
+                login,
+            );
         }
         if (status === 404 || status === 410 || (status >= 300 && status < 400)) {
             // The endpoint moved: re-discover on the next call instead of hitting a dead link forever

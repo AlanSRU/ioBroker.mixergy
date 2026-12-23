@@ -22,7 +22,8 @@ __export(cloud_exports, {
   MixergyApiError: () => MixergyApiError,
   MixergyAuthError: () => MixergyAuthError,
   MixergyCloud: () => MixergyCloud,
-  requireSafeLink: () => requireSafeLink
+  requireSafeLink: () => requireSafeLink,
+  responseExcerpt: () => responseExcerpt
 });
 module.exports = __toCommonJS(cloud_exports);
 var import_mutex = require("./mutex");
@@ -47,11 +48,17 @@ class MixergyAuthError extends MixergyApiError {
   /**
    * @param message - error text
    * @param status - HTTP status, when there was a response
+   * @param login - true when the login itself was rejected (email/password), false for a later request
    */
-  constructor(message, status) {
+  constructor(message, status, login = true) {
     super(message, status);
+    this.login = login;
     this.name = "MixergyAuthError";
   }
+}
+function responseExcerpt(text) {
+  const clean = text.replace(/("(?:token|access_?token|refresh_?token|password)"\s*:\s*")[^"]*"/gi, '$1\u2026"').replace(/\s+/g, " ").trim();
+  return clean.length > 200 ? `${clean.slice(0, 200)}\u2026` : clean;
 }
 function requireSafeLink(href, name) {
   if (typeof href !== "string" || href === "") {
@@ -230,6 +237,7 @@ class MixergyCloud {
     });
   }
   async request(method, url, body, auth = true, retried = false) {
+    var _a, _b, _c, _d;
     const headers = { Accept: "application/json" };
     if (body !== void 0) {
       headers["Content-Type"] = "application/json";
@@ -239,6 +247,8 @@ class MixergyCloud {
     }
     let status;
     let text;
+    const started = Date.now();
+    const path = new URL(url).pathname;
     try {
       const res = await this.fetchImpl(url, {
         method,
@@ -250,15 +260,29 @@ class MixergyCloud {
       status = res.status;
       text = await res.text();
     } catch (err) {
-      throw new MixergyApiError(`${method} ${new URL(url).pathname} failed: ${err.message}`);
+      (_b = (_a = this.options).debug) == null ? void 0 : _b.call(
+        _a,
+        `${method} ${path} failed after ${Date.now() - started} ms: ${err.message}`
+      );
+      throw new MixergyApiError(`${method} ${path} failed: ${err.message}`);
     }
+    (_d = (_c = this.options).debug) == null ? void 0 : _d.call(
+      _c,
+      `${method} ${path} \u2192 HTTP ${status} in ${Date.now() - started} ms${auth ? retried ? " (after re-login)" : "" : " (no token)"}`
+    );
     if (status === 401 || status === 403) {
       if (auth && status === 401 && !retried) {
         this.token = null;
         return this.request(method, url, body, auth, true);
       }
       this.token = null;
-      throw new MixergyAuthError(`Mixergy rejected the credentials (HTTP ${status})`, status);
+      const login = !auth && method === "POST";
+      const excerpt = responseExcerpt(text);
+      throw new MixergyAuthError(
+        `Mixergy rejected the ${login ? "login" : "request"}: ${method} ${path} returned HTTP ${status}${excerpt ? ` (${excerpt})` : ""}`,
+        status,
+        login
+      );
     }
     if (status === 404 || status === 410 || status >= 300 && status < 400) {
       this.clearDiscovery();
@@ -283,6 +307,7 @@ class MixergyCloud {
   MixergyApiError,
   MixergyAuthError,
   MixergyCloud,
-  requireSafeLink
+  requireSafeLink,
+  responseExcerpt
 });
 //# sourceMappingURL=cloud.js.map

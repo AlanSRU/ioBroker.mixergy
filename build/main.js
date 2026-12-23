@@ -30,6 +30,7 @@ const POLL_MIN_S = 30;
 const POLL_MAX_S = 300;
 const POLL_DEFAULT_S = 60;
 const AUTH_RETRY_MS = 30 * 6e4;
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB");
 const REPOLL_AFTER_WRITE_MS = 2e3;
 const STALE_MIN_MS = 5 * 6e4;
 const LOCAL_STATUS_INTERVAL_MS = 1e4;
@@ -46,6 +47,10 @@ class Mixergy extends utils.Adapter {
   polling = false;
   pollAgain = false;
   cloudFailures = 0;
+  /** When the current run of failed cloud polls began (0 while the cloud works). */
+  cloudDownSince = 0;
+  /** Last failure logged, so a long outage of the same kind logs once an hour, not every poll. */
+  lastFailureLog = { message: "", at: 0 };
   /** Keys of problems already logged, so a repeating failure warns once. */
   warned = /* @__PURE__ */ new Set();
   /** Set first thing in onUnload, so in-flight work stops before writing or opening resources. */
@@ -84,7 +89,11 @@ class Mixergy extends utils.Adapter {
     this.pollIntervalMs = ((_a = (0, import_parse.toClampedNumber)(this.config.pollInterval, POLL_MIN_S, POLL_MAX_S)) != null ? _a : POLL_DEFAULT_S) * 1e3;
     const username = this.config.username.trim();
     if (username && this.config.password) {
-      this.cloud = new import_cloud.MixergyCloud({ username, password: this.config.password });
+      this.cloud = new import_cloud.MixergyCloud({
+        username,
+        password: this.config.password,
+        debug: (message) => this.log.debug(`Cloud: ${message}`)
+      });
     }
     const localSerial = this.config.localSerial.trim().toUpperCase();
     if (this.config.enableLocal) {
@@ -275,29 +284,45 @@ class Mixergy extends utils.Adapter {
     tank.lastSampleAt = now;
   }
   async cloudSucceeded() {
+    if (this.cloudDownSince) {
+      const minutes = Math.round((Date.now() - this.cloudDownSince) / 6e4);
+      this.log.info(
+        `Mixergy cloud reachable again after ${this.cloudFailures} failed poll${this.cloudFailures === 1 ? "" : "s"} (down since ${clock(this.cloudDownSince)}, ${minutes} min).`
+      );
+    }
     this.cloudFailures = 0;
+    this.cloudDownSince = 0;
+    this.lastFailureLog = { message: "", at: 0 };
     this.authBlockedUntil = 0;
     this.clearWarning("auth-write");
-    if (this.clearWarning("cloud")) {
-      this.log.info("Mixergy cloud reachable again.");
-    }
     await this.write("info.connection", true);
     await this.write("info.lastUpdate", Date.now());
   }
   async cloudFailed(err) {
     this.cloudFailures++;
+    const now = Date.now();
+    this.cloudDownSince || (this.cloudDownSince = now);
     for (const tank of this.tanks.values()) {
       tank.lastPower = null;
     }
-    if (err instanceof import_cloud.MixergyAuthError) {
-      if (!this.warned.has("cloud")) {
-        this.warned.add("cloud");
-        this.log.error(`${err.message}. Check the account email and password in the instance settings.`);
+    const auth = err instanceof import_cloud.MixergyAuthError;
+    const retryMs = auth ? AUTH_RETRY_MS : this.pollIntervalMs;
+    await this.write("info.lastError", `${new Date(now).toISOString()} ${err.message}`);
+    const repeat = err.message === this.lastFailureLog.message && now - this.lastFailureLog.at < 36e5;
+    if (auth || !repeat) {
+      this.lastFailureLog = { message: err.message, at: now };
+      const hint = auth && err.login ? " Check the account email and password in the instance settings." : "";
+      const text = `${err.message} (failed poll ${this.cloudFailures} since ${clock(this.cloudDownSince)}, next try in ${Math.round(retryMs / 6e4) || 1} min).${hint}`;
+      if (auth && this.cloudFailures === 1) {
+        this.log.error(text);
+      } else {
+        this.log.warn(text);
       }
+    }
+    if (auth) {
       await this.write("info.connection", false);
       return;
     }
-    this.warnOnce("cloud", `Mixergy cloud request failed: ${err.message}`);
     if (this.cloudFailures >= 2) {
       await this.write("info.connection", false);
     }

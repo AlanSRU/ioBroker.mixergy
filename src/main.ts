@@ -22,6 +22,13 @@ const POLL_MAX_S = 300;
 const POLL_DEFAULT_S = 60;
 /** After a rejected login, wait this long before trying again so the account isn't locked. */
 const AUTH_RETRY_MS = 30 * 60_000;
+
+/**
+ * '22:50:44' in the host's time zone, for log lines.
+ *
+ * @param ms - time in ms since the epoch
+ */
+const clock = (ms: number): string => new Date(ms).toLocaleTimeString('en-GB');
 /** Delay before re-polling after a write, so the cloud has applied it. */
 const REPOLL_AFTER_WRITE_MS = 2_000;
 const STALE_MIN_MS = 5 * 60_000;
@@ -53,6 +60,10 @@ class Mixergy extends utils.Adapter {
     private polling = false;
     private pollAgain = false;
     private cloudFailures = 0;
+    /** When the current run of failed cloud polls began (0 while the cloud works). */
+    private cloudDownSince = 0;
+    /** Last failure logged, so a long outage of the same kind logs once an hour, not every poll. */
+    private lastFailureLog = { message: '', at: 0 };
     /** Keys of problems already logged, so a repeating failure warns once. */
     private readonly warned = new Set<string>();
     /** Set first thing in onUnload, so in-flight work stops before writing or opening resources. */
@@ -97,7 +108,11 @@ class Mixergy extends utils.Adapter {
 
         const username = this.config.username.trim();
         if (username && this.config.password) {
-            this.cloud = new MixergyCloud({ username, password: this.config.password });
+            this.cloud = new MixergyCloud({
+                username,
+                password: this.config.password,
+                debug: message => this.log.debug(`Cloud: ${message}`),
+            });
         }
 
         const localSerial = this.config.localSerial.trim().toUpperCase();
@@ -306,30 +321,47 @@ class Mixergy extends utils.Adapter {
     }
 
     private async cloudSucceeded(): Promise<void> {
+        if (this.cloudDownSince) {
+            const minutes = Math.round((Date.now() - this.cloudDownSince) / 60_000);
+            this.log.info(
+                `Mixergy cloud reachable again after ${this.cloudFailures} failed poll${this.cloudFailures === 1 ? '' : 's'} (down since ${clock(this.cloudDownSince)}, ${minutes} min).`,
+            );
+        }
         this.cloudFailures = 0;
+        this.cloudDownSince = 0;
+        this.lastFailureLog = { message: '', at: 0 };
         this.authBlockedUntil = 0;
         this.clearWarning('auth-write');
-        if (this.clearWarning('cloud')) {
-            this.log.info('Mixergy cloud reachable again.');
-        }
         await this.write('info.connection', true);
         await this.write('info.lastUpdate', Date.now());
     }
 
     private async cloudFailed(err: Error): Promise<void> {
         this.cloudFailures++;
+        const now = Date.now();
+        this.cloudDownSince ||= now;
         for (const tank of this.tanks.values()) {
             tank.lastPower = null;
         }
-        if (err instanceof MixergyAuthError) {
-            if (!this.warned.has('cloud')) {
-                this.warned.add('cloud');
-                this.log.error(`${err.message}. Check the account email and password in the instance settings.`);
+        const auth = err instanceof MixergyAuthError;
+        const retryMs = auth ? AUTH_RETRY_MS : this.pollIntervalMs;
+        await this.write('info.lastError', `${new Date(now).toISOString()} ${err.message}`);
+        // Every auth failure is logged (they're 30 min apart); other failures when the error changes and hourly
+        const repeat = err.message === this.lastFailureLog.message && now - this.lastFailureLog.at < 3600_000;
+        if (auth || !repeat) {
+            this.lastFailureLog = { message: err.message, at: now };
+            const hint = auth && err.login ? ' Check the account email and password in the instance settings.' : '';
+            const text = `${err.message} (failed poll ${this.cloudFailures} since ${clock(this.cloudDownSince)}, next try in ${Math.round(retryMs / 60_000) || 1} min).${hint}`;
+            if (auth && this.cloudFailures === 1) {
+                this.log.error(text);
+            } else {
+                this.log.warn(text);
             }
+        }
+        if (auth) {
             await this.write('info.connection', false);
             return;
         }
-        this.warnOnce('cloud', `Mixergy cloud request failed: ${err.message}`);
         // One blip or timeout shouldn't flag the connection as lost
         if (this.cloudFailures >= 2) {
             await this.write('info.connection', false);
